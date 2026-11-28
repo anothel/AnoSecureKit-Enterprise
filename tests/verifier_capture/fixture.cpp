@@ -65,7 +65,21 @@ int mark_later(argument_view path)
     return mark(path);
 }
 
-bool spawn_marker(argument_view executable, const argument_string& path)
+#ifdef _WIN32
+constexpr auto ready_suffix = L".ready";
+#else
+constexpr auto ready_suffix = ".ready";
+#endif
+
+int mark_descendant(const argument_string& path)
+{
+    if (mark(path + ready_suffix) != 0) {
+        return fixture_error;
+    }
+    return mark_later(path);
+}
+
+bool spawn_marker(argument_view executable, const argument_string& path, bool keep_streams)
 {
 #ifdef _WIN32
     const argument_string application(executable);
@@ -73,12 +87,14 @@ bool spawn_marker(argument_view executable, const argument_string& path)
     auto command = L"\"" + application + L"\" mark-later \"" + path + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    if (keep_streams) {
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    }
     PROCESS_INFORMATION child{};
-    if (!CreateProcessW(application.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr,
+    if (!CreateProcessW(application.c_str(), command.data(), nullptr, nullptr, keep_streams, 0, nullptr, nullptr,
                         &startup, &child)) {
         return false;
     }
@@ -89,7 +105,11 @@ bool spawn_marker(argument_view executable, const argument_string& path)
     (void)executable;
     const auto child = fork();
     if (child == 0) {
-        _exit(mark_later(path));
+        if (!keep_streams) {
+            close(STDOUT_FILENO);
+            close(STDERR_FILENO);
+        }
+        _exit(mark_descendant(path));
     }
     return child > 0;
 #endif
@@ -107,7 +127,15 @@ void report_limit_bytes()
 
 int emit_rejected_output(std::string_view mode)
 {
-    if (mode == "malformed-stdout" || mode == "malformed-stderr") {
+    if (mode == "byte-context-control" || mode == "byte-context-nul") {
+        // Neutral JSON exercises the historical byte count without carrying
+        // attestation claims or depending on a vulnerable verifier.
+        std::cout << R"({"sample":")" << std::string(358, 'x');
+        if (mode == "byte-context-nul") {
+            std::cout.put('\0');
+        }
+        std::cout << std::string(358, 'x') << "\"}\n";
+    } else if (mode == "malformed-stdout" || mode == "malformed-stderr") {
         auto& stream = mode == "malformed-stdout" ? std::cout : std::cerr;
         stream.write("\xc3(", 2);
     } else if (mode == "nul-stdout" || mode == "nul-stderr") {
@@ -206,21 +234,35 @@ int run_fixture(int argc, argument_char** argv)
 #endif
     }
     if (mode == "mark-later" && argc == 3) {
-        return mark_later(argv[2]);
+        return mark_descendant(argv[2]);
     }
-    if (mode == "tree" && argc == 3) {
+    if ((mode == "tree" || mode == "tree-after-exit") && argc == 3) {
         const argument_string marker(argv[2]);
+        const bool keep_streams = mode == "tree";
 #ifdef _WIN32
-        if (!spawn_marker(argv[0], marker + L".child") || mark(marker + L".started") != 0) {
-            return fixture_error;
-        }
-        return mark_later(marker + L".parent");
+        const auto child = marker + L".child";
+        const auto started = marker + L".started";
+        const auto parent = marker + L".parent";
 #else
-        if (!spawn_marker(argv[0], marker + ".child") || mark(marker + ".started") != 0) {
+        const auto child = marker + ".child";
+        const auto started = marker + ".started";
+        const auto parent = marker + ".parent";
+#endif
+        if (!spawn_marker(argv[0], child, keep_streams) || mark(started) != 0) {
             return fixture_error;
         }
-        return mark_later(marker + ".parent");
-#endif
+        if (keep_streams) {
+            return mark_later(parent);
+        }
+        const auto ready = std::filesystem::path(child + ready_suffix);
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (std::filesystem::exists(ready)) {
+                return 0;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        return fixture_error;
     }
     return emit_rejected_output(mode);
 }
@@ -230,7 +272,9 @@ int run_fixture(int argc, argument_char** argv)
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv)
 {
-    if (_setmode(_fileno(stdout), _O_BINARY) == -1 || _setmode(_fileno(stderr), _O_BINARY) == -1) {
+    const bool marker_process = argc == 3 && argument_view(argv[1]) == L"mark-later";
+    if (!marker_process &&
+        (_setmode(_fileno(stdout), _O_BINARY) == -1 || _setmode(_fileno(stderr), _O_BINARY) == -1)) {
         return fixture_error;
     }
     return run_fixture(argc, argv);

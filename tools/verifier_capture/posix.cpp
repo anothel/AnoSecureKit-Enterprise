@@ -5,6 +5,7 @@
 #include <array>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
@@ -13,6 +14,11 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/proc.h>
+#endif
 
 extern char** environ;
 
@@ -152,15 +158,15 @@ public:
         // prevents a recycled PID from referring to an unrelated group.
         const pid_t leader = leader_;
         leader_ = -1;
-        const bool group_signalled = kill(-leader, SIGKILL) == 0 || errno == ESRCH;
-        if (!group_signalled) {
+        const auto until = Clock::now() + 1s;
+        const bool stopped = stop_group(leader, until);
+        if (!stopped) {
             kill(leader, SIGKILL);
         }
-        const auto until = Clock::now() + 1s;
         do {
             const pid_t waited = waitpid(leader, nullptr, WNOHANG);
             if (waited == leader) {
-                return group_signalled;
+                return stopped && Clock::now() <= until;
             }
             if (waited < 0 && errno != EINTR) {
                 return false;
@@ -171,6 +177,74 @@ public:
     }
 
 private:
+#ifdef __APPLE__
+    using GroupMembers = std::array<pid_t, 64>;
+
+    static int list_members(std::uint32_t group, GroupMembers& members) {
+        errno = 0;
+        const int bytes = proc_listpids(PROC_PGRP_ONLY, group, members.data(),
+                                        static_cast<int>(sizeof(members)));
+        if (bytes < 0 || bytes >= static_cast<int>(sizeof(members)) ||
+            bytes % static_cast<int>(sizeof(pid_t)) != 0 || (bytes == 0 && errno != 0)) {
+            return -1;
+        }
+        return bytes / static_cast<int>(sizeof(pid_t));
+    }
+
+    static bool no_live_members(pid_t leader) {
+        const auto group = static_cast<std::uint32_t>(leader);
+        GroupMembers members{};
+        const int count = list_members(group, members);
+        if (count < 0) {
+            return false;
+        }
+        for (auto member = members.begin(); member != members.begin() + count; ++member) {
+            struct proc_bsdshortinfo info {};
+            // The nonzero argument allows libproc to inspect zombies.
+            errno = 0;
+            if (proc_pidinfo(*member, PROC_PIDT_SHORTBSDINFO, 1, &info,
+                             static_cast<int>(sizeof(info))) != static_cast<int>(sizeof(info))) {
+                if (errno != ESRCH) {
+                    return false;
+                }
+            } else if (info.pbsi_pgid == group && info.pbsi_status != SZOMB) {
+                return false;
+            }
+        }
+        // A member could have forked between the inventory and its exit.
+        // Every remaining PID must already have been checked.
+        GroupMembers remaining{};
+        const int remaining_count = list_members(group, remaining);
+        const auto end = members.begin() + count;
+        return remaining_count >= 0 &&
+               std::all_of(remaining.begin(), remaining.begin() + remaining_count, [&](pid_t member) {
+                   return std::find(members.begin(), end, member) != end;
+               });
+    }
+#endif
+
+    static bool stop_group(pid_t leader, [[maybe_unused]] Clock::time_point until) {
+#ifdef __APPLE__
+        while (Clock::now() < until) {
+            const int result = kill(-leader, SIGKILL);
+            const int signal_error = result == 0 ? 0 : errno;
+            // Darwin can report EPERM for a group containing only zombies.
+            // Verify the entire group rather than treating permission failure
+            // as evidence of exit. Keep its leader waitable until finished.
+            if ((result == 0 || signal_error == EPERM || signal_error == ESRCH) && no_live_members(leader)) {
+                return Clock::now() <= until;
+            }
+            if (result != 0 || Clock::now() >= until) {
+                return false;
+            }
+            poll(nullptr, 0, 5);
+        }
+        return false;
+#else
+        return kill(-leader, SIGKILL) == 0 || errno == ESRCH;
+#endif
+    }
+
     pid_t leader_;
 };
 
