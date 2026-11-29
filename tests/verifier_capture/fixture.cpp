@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -79,29 +80,80 @@ int mark_descendant(const argument_string& path)
     return mark_later(path);
 }
 
-bool spawn_marker(argument_view executable, const argument_string& path, bool keep_streams)
-{
 #ifdef _WIN32
+using MarkerProcess = std::unique_ptr<void, decltype(&CloseHandle)>;
+
+void marker_error(const char* stage, DWORD code)
+{
+    std::cerr << "fixture " << stage << " Win32 error " << code << '\n';
+}
+
+MarkerProcess spawn_marker(argument_view executable, const argument_string& path, bool keep_streams)
+{
     const argument_string application(executable);
     // Windows paths cannot contain quotes, and the marker path has a filename.
     auto command = L"\"" + application + L"\" mark-later \"" + path + L"\"";
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    if (keep_streams) {
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-        startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    }
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     PROCESS_INFORMATION child{};
-    if (!CreateProcessW(application.c_str(), command.data(), nullptr, nullptr, keep_streams, 0, nullptr, nullptr,
-                        &startup, &child)) {
-        return false;
+    if (keep_streams) {
+        startup.StartupInfo.cb = sizeof(STARTUPINFOW);
+        startup.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        startup.StartupInfo.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        startup.StartupInfo.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        if (!CreateProcessW(application.c_str(), command.data(), nullptr, nullptr, TRUE, 0,
+                            nullptr, nullptr, &startup.StartupInfo, &child)) {
+            marker_error("launch", GetLastError());
+            return MarkerProcess(nullptr, CloseHandle);
+        }
+    } else {
+        // Explicitly pass only NUL. Selecting NUL as the standard streams
+        // alone would still allow capture-pipe handles to be inherited.
+        SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE stream = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (stream == INVALID_HANDLE_VALUE) {
+            marker_error("open-null", GetLastError());
+            return MarkerProcess(nullptr, CloseHandle);
+        }
+        const MarkerProcess null_stream(stream, CloseHandle);
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        if (size == 0) {
+            marker_error("size-handles", GetLastError());
+            return MarkerProcess(nullptr, CloseHandle);
+        }
+        const auto storage = std::make_unique<unsigned char[]>(size);
+        startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.get());
+        if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size)) {
+            marker_error("init-handles", GetLastError());
+            return MarkerProcess(nullptr, CloseHandle);
+        }
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.hStdInput = stream;
+        startup.StartupInfo.hStdOutput = stream;
+        startup.StartupInfo.hStdError = stream;
+        const bool listed = UpdateProcThreadAttribute(startup.lpAttributeList, 0,
+                                                       PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &stream,
+                                                       sizeof(stream), nullptr, nullptr) != FALSE;
+        const bool launched = listed &&
+            CreateProcessW(application.c_str(), command.data(), nullptr, nullptr, TRUE,
+                           EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                           nullptr, nullptr, &startup.StartupInfo, &child) != FALSE;
+        if (!launched) {
+            marker_error(listed ? "launch" : "list-handles", GetLastError());
+        }
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
+        if (!launched) {
+            return MarkerProcess(nullptr, CloseHandle);
+        }
     }
     CloseHandle(child.hThread);
-    CloseHandle(child.hProcess);
-    return true;
+    return MarkerProcess(child.hProcess, CloseHandle);
+}
 #else
+bool spawn_marker(argument_view executable, const argument_string& path, bool keep_streams)
+{
     (void)executable;
     const auto child = fork();
     if (child == 0) {
@@ -112,8 +164,8 @@ bool spawn_marker(argument_view executable, const argument_string& path, bool ke
         _exit(mark_descendant(path));
     }
     return child > 0;
-#endif
 }
+#endif
 
 void report_limit_bytes()
 {
@@ -248,7 +300,8 @@ int run_fixture(int argc, argument_char** argv)
         const auto started = marker + ".started";
         const auto parent = marker + ".parent";
 #endif
-        if (!spawn_marker(argv[0], child, keep_streams) || mark(started) != 0) {
+        const auto descendant = spawn_marker(argv[0], child, keep_streams);
+        if (!descendant || mark(started) != 0) {
             return fixture_error;
         }
         if (keep_streams) {
@@ -258,6 +311,19 @@ int run_fixture(int argc, argument_char** argv)
         const auto deadline = std::chrono::steady_clock::now() + 1s;
         while (std::chrono::steady_clock::now() < deadline) {
             if (std::filesystem::exists(ready)) {
+#ifdef _WIN32
+                // Show that the ready descendant is still alive before the
+                // leader exits. An early descendant exit is a fixture error.
+                const DWORD state = WaitForSingleObject(descendant.get(), 0);
+                if (state != WAIT_TIMEOUT) {
+                    if (state == WAIT_FAILED) {
+                        marker_error("check-child", GetLastError());
+                    } else {
+                        std::cerr << "fixture descendant exited before leader\n";
+                    }
+                    return fixture_error;
+                }
+#endif
                 return 0;
             }
             std::this_thread::sleep_for(5ms);
